@@ -72,3 +72,77 @@ def remove_session(session_id: str, authorization: str | None = Header(default=N
     if sessions.pop(session_id, None) is None:
         raise HTTPException(404, "Session not found")
     return {"deleted": True}
+
+
+# Prototype real-time relay. Clients connect directly to the worker URL returned
+# by the controller, using ws:// or wss:// as appropriate.
+import json
+from fastapi import WebSocket, WebSocketDisconnect
+
+room_connections: dict[str, set[WebSocket]] = {}
+
+async def broadcast_room(session_id: str, message: dict):
+    peers = list(room_connections.get(session_id, set()))
+    stale = []
+    for peer in peers:
+        try:
+            await peer.send_json(message)
+        except Exception:
+            stale.append(peer)
+    for peer in stale:
+        room_connections.get(session_id, set()).discard(peer)
+
+@app.websocket("/ws/{session_id}")
+async def realtime_game_socket(websocket: WebSocket, session_id: str):
+    player_id = (websocket.query_params.get("player_id") or "").strip()
+    session = sessions.get(session_id)
+    if not session or not player_id or len(player_id) > 100:
+        await websocket.close(code=4404)
+        return
+    if player_id not in session["players"] and len(session["players"]) >= session["player_limit"]:
+        await websocket.close(code=4409)
+        return
+
+    await websocket.accept()
+    if player_id not in session["players"]:
+        session["players"].append(player_id)
+    room_connections.setdefault(session_id, set()).add(websocket)
+    await broadcast_room(session_id, {"type": "player_joined", "player_id": player_id,
+                                      "player_count": len(session["players"])})
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            if len(raw.encode("utf-8")) > 16384:
+                await websocket.send_json({"type": "error", "message": "Message too large"})
+                continue
+            try:
+                message = json.loads(raw)
+            except json.JSONDecodeError:
+                await websocket.send_json({"type": "error", "message": "Invalid JSON"})
+                continue
+            if not isinstance(message, dict):
+                await websocket.send_json({"type": "error", "message": "Message must be a JSON object"})
+                continue
+
+            kind = message.get("type")
+            if kind == "ping":
+                await websocket.send_json({"type": "pong"})
+                continue
+            if kind == "state" and isinstance(message.get("data"), dict):
+                outgoing = {"type": "state", "player_id": player_id, "data": message["data"]}
+            elif kind == "chat" and isinstance(message.get("text"), str) and len(message["text"]) <= 500:
+                outgoing = {"type": "chat", "player_id": player_id, "text": message["text"]}
+            else:
+                await websocket.send_json({"type": "error", "message": "Use type=state with object data, type=chat with text, or type=ping"})
+                continue
+            await broadcast_room(session_id, outgoing)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        room_connections.get(session_id, set()).discard(websocket)
+        if player_id in session["players"]:
+            session["players"].remove(player_id)
+        if not room_connections.get(session_id):
+            room_connections.pop(session_id, None)
+        await broadcast_room(session_id, {"type": "player_left", "player_id": player_id,
+                                           "player_count": len(session["players"])})
