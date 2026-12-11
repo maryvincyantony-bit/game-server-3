@@ -1,4 +1,9 @@
-"""Download and cache static world ZIPs from the controller's Google Drive index."""
+"""Download, cache, inspect and serve folder-based HTML game worlds.
+
+World packages are ZIP archives uploaded to Google Drive. A package may contain
+index.html at its root or one enclosing game folder, plus assets/ and levels/.
+"""
+import mimetypes
 import os
 import shutil
 import zipfile
@@ -6,6 +11,7 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 router = APIRouter(tags=["world-loading"])
@@ -48,6 +54,67 @@ def _safe_extract(archive_path: Path, destination: Path) -> int:
         return len([entry for entry in entries if not entry.is_dir()])
 
 
+def _loaded_world(world_id: int) -> tuple[Path, dict]:
+    item = loaded_worlds.get(world_id)
+    if not item:
+        raise HTTPException(404, "World is not loaded on this worker")
+    extracted = Path(item["path"]).resolve()
+    if not extracted.is_dir():
+        raise HTTPException(404, "Cached world files are missing")
+
+    # Accept either a ZIP with index.html at its root or one enclosing game folder.
+    if (extracted / "index.html").is_file():
+        root = extracted
+    else:
+        candidates = [
+            child for child in extracted.iterdir()
+            if child.is_dir() and (child / "index.html").is_file()
+        ]
+        if len(candidates) != 1:
+            raise HTTPException(
+                422,
+                "World package must contain index.html at its root or in one game folder",
+            )
+        root = candidates[0]
+    return root, item
+
+
+def _level_entries(root: Path, world_id: int) -> list[dict]:
+    levels_dir = root / "levels"
+    if not levels_dir.is_dir():
+        return []
+
+    entries: list[dict] = []
+    for child in sorted(levels_dir.iterdir(), key=lambda p: p.name.casefold()):
+        if child.is_dir():
+            candidates = [
+                child / "index.html",
+                child / "level.html",
+                child / "main.html",
+            ]
+            entry = next((p for p in candidates if p.is_file()), None)
+            if entry is None:
+                html_files = sorted(child.glob("*.html"), key=lambda p: p.name.casefold())
+                entry = html_files[0] if html_files else None
+            if entry is not None:
+                relative = entry.relative_to(root).as_posix()
+                entries.append({
+                    "level_id": child.name,
+                    "name": child.name,
+                    "entrypoint": relative,
+                    "url": f"/worlds/{world_id}/content/{relative}",
+                })
+        elif child.is_file() and child.suffix.lower() in {".html", ".htm"}:
+            relative = child.relative_to(root).as_posix()
+            entries.append({
+                "level_id": child.stem,
+                "name": child.stem,
+                "entrypoint": relative,
+                "url": f"/worlds/{world_id}/content/{relative}",
+            })
+    return entries
+
+
 @router.post("/worlds/load")
 async def load_world(body: WorldLoadRequest, authorization: str | None = Header(default=None)):
     _authorize(authorization)
@@ -83,7 +150,7 @@ async def load_world(body: WorldLoadRequest, authorization: str | None = Header(
                         output.write(chunk)
 
         if not zipfile.is_zipfile(temp_archive):
-            raise HTTPException(415, "World files must be valid ZIP archives")
+            raise HTTPException(415, "World packages must be valid ZIP archives containing the game folder")
         staging = CACHE_ROOT / f"{body.world_id}.extracting"
         if staging.exists():
             shutil.rmtree(staging)
@@ -93,6 +160,20 @@ async def load_world(body: WorldLoadRequest, authorization: str | None = Header(
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)
             raise
+
+        # Validate the package before replacing a previously cached copy.
+        if not (staging / "index.html").is_file():
+            roots = [
+                child for child in staging.iterdir()
+                if child.is_dir() and (child / "index.html").is_file()
+            ]
+            if len(roots) != 1:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise HTTPException(
+                    422,
+                    "ZIP must contain index.html at its root or inside exactly one game folder",
+                )
+
         if target.exists():
             shutil.rmtree(target)
         staging.replace(target)
@@ -103,12 +184,17 @@ async def load_world(body: WorldLoadRequest, authorization: str | None = Header(
             "archive_bytes": total,
             "path": str(target),
         }
+        root, _ = _loaded_world(body.world_id)
+        levels = _level_entries(root, body.world_id)
         return {
             "loaded": True,
             "cached": False,
             "world_id": body.world_id,
             "archive_bytes": total,
             "files": file_count,
+            "game_entrypoint": f"/worlds/{body.world_id}/content/index.html",
+            "levels_count": len(levels),
+            "levels": levels,
         }
     except HTTPException:
         temp_archive.unlink(missing_ok=True)
@@ -119,6 +205,58 @@ async def load_world(body: WorldLoadRequest, authorization: str | None = Header(
     except (zipfile.BadZipFile, ValueError, OSError) as exc:
         temp_archive.unlink(missing_ok=True)
         raise HTTPException(422, f"World archive could not be loaded: {type(exc).__name__}")
+
+
+@router.get("/worlds/{world_id}/manifest")
+def world_manifest(world_id: int):
+    root, item = _loaded_world(world_id)
+    levels = _level_entries(root, world_id)
+    return {
+        "world_id": world_id,
+        "loaded": True,
+        "game_entrypoint": f"/worlds/{world_id}/content/index.html",
+        "levels": levels,
+        "files": item["files"],
+    }
+
+
+@router.get("/worlds/{world_id}/levels")
+def world_levels(world_id: int):
+    root, _ = _loaded_world(world_id)
+    levels = _level_entries(root, world_id)
+    return {"world_id": world_id, "levels": levels, "count": len(levels)}
+
+
+def _serve_world_file(world_id: int, file_path: str = "index.html"):
+    root, _ = _loaded_world(world_id)
+    requested = PurePosixPath(file_path or "index.html")
+    if requested.is_absolute() or ".." in requested.parts:
+        raise HTTPException(400, "Invalid world file path")
+    candidate = (root / Path(*requested.parts)).resolve()
+    try:
+        candidate.relative_to(root.resolve())
+    except ValueError:
+        raise HTTPException(400, "Invalid world file path")
+    if candidate.is_dir():
+        candidate = candidate / "index.html"
+    if not candidate.is_file():
+        raise HTTPException(404, "World file not found")
+    media_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+    return FileResponse(
+        candidate,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=300"},
+    )
+
+
+@router.get("/worlds/{world_id}/content")
+def world_entrypoint(world_id: int):
+    return _serve_world_file(world_id, "index.html")
+
+
+@router.get("/worlds/{world_id}/content/{file_path:path}")
+def world_content(world_id: int, file_path: str):
+    return _serve_world_file(world_id, file_path)
 
 
 @router.get("/worlds/{world_id}/status")
