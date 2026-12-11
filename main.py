@@ -22,6 +22,11 @@ class SessionCreate(BaseModel):
 class PlayerRequest(BaseModel):
     player_id: str = Field(min_length=1, max_length=100)
 
+
+class StateRequest(BaseModel):
+    data: dict = Field(default_factory=dict)
+
+
 @app.get("/")
 def root():
     return {"name": SERVICE, "status": "online"}
@@ -47,7 +52,7 @@ def create_session(body: SessionCreate, authorization: str | None = Header(defau
     if len(sessions) >= 100:
         raise HTTPException(503, "Server capacity reached")
     session_id = secrets.token_urlsafe(16)
-    sessions[session_id] = {"game_id": body.game_id, "player_limit": body.player_limit, "players": []}
+    sessions[session_id] = {"game_id": body.game_id, "player_limit": body.player_limit, "players": [], "state": {}}
     return {"session_id": session_id, "service": SERVICE}
 
 @app.post("/sessions/{session_id}/join")
@@ -73,6 +78,27 @@ def leave_session(session_id: str, body: PlayerRequest, authorization: str | Non
         raise HTTPException(404, "Player not in session")
     session["players"].remove(body.player_id)
     return {"left": True, "player_count": len(session["players"])}
+
+
+@app.post("/sessions/{session_id}/state")
+def save_session_state(session_id: str, body: StateRequest, authorization: str | None = Header(default=None)):
+    check_token(authorization)
+    session = sessions.get(session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    encoded = json.dumps(body.data, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > 65536:
+        raise HTTPException(413, "State exceeds 65536 bytes")
+    session["state"] = body.data
+    return {"saved": True, "session_id": session_id, "max_bytes": 65536}
+
+@app.get("/sessions/{session_id}/state")
+def get_session_state(session_id: str, authorization: str | None = Header(default=None)):
+    check_token(authorization)
+    session = sessions.get(session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    return {"session_id": session_id, "data": session.get("state", {})}
 
 @app.delete("/sessions/{session_id}")
 def remove_session(session_id: str, authorization: str | None = Header(default=None)):
