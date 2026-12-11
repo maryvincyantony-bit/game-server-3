@@ -1,5 +1,6 @@
 import os
 import secrets
+import psutil
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
@@ -31,7 +32,14 @@ def health():
 
 @app.get("/status")
 def status():
-    return {"service": SERVICE, "active_sessions": len(sessions), "active_players": sum(len(s["players"]) for s in sessions.values()), "capacity": 100}
+    return {
+        "service": SERVICE,
+        "active_sessions": len(sessions),
+        "active_players": sum(len(s["players"]) for s in sessions.values()),
+        "capacity": 100,
+        "cpu_percent": psutil.cpu_percent(interval=None),
+        "memory_percent": psutil.virtual_memory().percent,
+    }
 
 @app.post("/sessions")
 def create_session(body: SessionCreate, authorization: str | None = Header(default=None)):
