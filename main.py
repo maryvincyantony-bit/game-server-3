@@ -187,3 +187,8 @@ async def realtime_game_socket(websocket: WebSocket, session_id: str):
             room_connections.pop(session_id, None)
         await broadcast_room(session_id, {"type": "player_left", "player_id": player_id,
                                            "player_count": len(session["players"])})
+
+
+# Drive-backed world cache and loading endpoints.
+from world_loader import router as world_router
+app.include_router(world_router)
