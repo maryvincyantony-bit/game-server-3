@@ -25,3 +25,35 @@ Set `GOOGLE_SERVICE_ACCOUNT_JSON` and `GOOGLE_DRIVE_FOLDER_ID` in Render. Share 
 
 The internal worker routes for session creation, joining, leaving, checkpoint writes and deletion require the shared server-side Bearer token.
 
+
+
+## Folder-based HTML worlds
+
+Worlds are uploaded to the controller as ZIP packages. Include the complete game
+folder and preserve relative paths:
+
+```text
+game.zip
+  index.html
+  assets/
+  scripts/
+  levels/
+    level-01/
+      index.html
+    level-02/
+      index.html
+```
+
+The package may also contain one enclosing game directory with its own
+`index.html`. The worker downloads and extracts the package into its local
+cache when the controller calls `POST /worlds/load`.
+
+After loading, the worker serves:
+- `GET /worlds/{world_id}/content` — game entrypoint.
+- `GET /worlds/{world_id}/content/{path}` — HTML, JavaScript, CSS, images and other files.
+- `GET /worlds/{world_id}/manifest` — game entrypoint and level manifest.
+- `GET /worlds/{world_id}/levels` — available level entrypoints.
+
+Static game files are public content. Keep secrets and private data out of HTML,
+JavaScript, and asset packages. The worker handles file delivery and WebSocket
+transport; the game code remains responsible for gameplay logic and state rules.
