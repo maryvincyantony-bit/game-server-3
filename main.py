@@ -138,6 +138,13 @@ async def realtime_game_socket(websocket: WebSocket, session_id: str):
         return
 
     await websocket.accept()
+    # Send the current authoritative session snapshot before room events so a
+    # reconnecting client can rebuild its local game state immediately.
+    await websocket.send_json({
+        "type": "session_state",
+        "session_id": session_id,
+        "data": session.get("state", {}),
+    })
     if player_id not in session["players"]:
         session["players"].append(player_id)
     room_connections.setdefault(session_id, set()).add(websocket)
